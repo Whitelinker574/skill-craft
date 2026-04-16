@@ -319,5 +319,6 @@ scripts/process_video.py   --video x.mp4 --do-everything
 | 展示 | `references/output-format.md` | CLI 返回机器输出，需要整理成用户消息时 |
 | Schema | `references/schemas.md` | 写评估代码时 |
 | 案例 | `references/examples.md` | 需要参考模式时 |
+| 发布 | `references/publishing-checklist.md` | 发布 skill 到公开仓库前 |
 | Subagents | `agents/grader.md` `comparator.md` `analyzer.md` | 启动对应 subagent 时 |
 | 脚本 | `scripts/run_eval.py` `run_loop.py` 等 | 运行自动化评估时 |
