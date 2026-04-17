@@ -8,15 +8,40 @@ for a set of queries. Outputs results as JSON.
 import argparse
 import json
 import os
-import select
+import queue
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 from scripts.utils import parse_skill_md
+
+
+def _drain_stdout(stream, q: "queue.Queue[bytes | None]") -> None:
+    """Background reader: blocking-read from a subprocess pipe into a queue.
+
+    Replaces the Unix-only ``select.select(process.stdout, ...)`` pattern.
+    On Windows, ``subprocess.PIPE`` returns a handle that ``select`` cannot
+    poll, so the original loop crashed before reading a single byte. Pushing
+    raw chunks through a ``queue.Queue`` lets the main loop poll with a
+    timeout (via ``q.get(timeout=...)``) on every platform.
+
+    A single ``None`` sentinel is enqueued at EOF so the consumer can break
+    cleanly without racing against ``process.poll()``.
+    """
+    try:
+        while True:
+            # ``read1`` returns whatever bytes are available without trying
+            # to fill the requested size — the right primitive for streaming.
+            chunk = stream.read1(8192)
+            if not chunk:
+                break
+            q.put(chunk)
+    finally:
+        q.put(None)
 
 
 def find_project_root() -> Path:
@@ -65,7 +90,9 @@ def run_single_query(
             f"# {skill_name}\n\n"
             f"This skill handles: {skill_description}\n"
         )
-        command_file.write_text(command_content)
+        # Explicit UTF-8: command descriptions frequently contain CJK and
+        # Windows would otherwise default to cp936/cp1252.
+        command_file.write_text(command_content, encoding="utf-8")
 
         cmd = [
             "claude",
@@ -97,21 +124,31 @@ def run_single_query(
         pending_tool_name = None
         accumulated_json = ""
 
+        # Cross-platform replacement for select.select on a subprocess pipe.
+        # A daemon thread does the blocking reads; the main loop polls a
+        # queue with a 1-second timeout so it can still honor the overall
+        # ``timeout`` budget.
+        stdout_q: "queue.Queue[bytes | None]" = queue.Queue()
+        reader = threading.Thread(
+            target=_drain_stdout, args=(process.stdout, stdout_q), daemon=True
+        )
+        reader.start()
+
         try:
             while time.time() - start_time < timeout:
-                if process.poll() is not None:
-                    remaining = process.stdout.read()
-                    if remaining:
-                        buffer += remaining.decode("utf-8", errors="replace")
-                    break
-
-                ready, _, _ = select.select([process.stdout], [], [], 1.0)
-                if not ready:
+                try:
+                    chunk = stdout_q.get(timeout=1.0)
+                except queue.Empty:
+                    # No data this second — check process status and loop
+                    # again so the timeout budget keeps ticking.
+                    if process.poll() is not None and stdout_q.empty():
+                        break
                     continue
 
-                chunk = os.read(process.stdout.fileno(), 8192)
-                if not chunk:
+                if chunk is None:
+                    # EOF sentinel from the reader thread.
                     break
+
                 buffer += chunk.decode("utf-8", errors="replace")
 
                 while "\n" in buffer:
@@ -276,7 +313,7 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="Print progress to stderr")
     args = parser.parse_args()
 
-    eval_set = json.loads(Path(args.eval_set).read_text())
+    eval_set = json.loads(Path(args.eval_set).read_text(encoding="utf-8"))
     skill_path = Path(args.skill_path)
 
     if not (skill_path / "SKILL.md").exists():
